@@ -834,8 +834,9 @@ fn tune_uvc_controls(index: &CameraIndex, windows_target: &str) -> Option<String
 }
 
 /// Whether an opened camera runs fast enough for a call. Every open path
-/// checks this, the format list pick too: a camera can run at another rate
-/// than the one it was asked for.
+/// checks this, the format list pick too (except on Windows, see
+/// `open_picked_format`): a camera can run at another rate than the one it
+/// was asked for.
 fn runs_at_capture_rate(format: &CameraFormat) -> bool {
     format.frame_rate() >= CAPTURE_FPS
 }
@@ -888,6 +889,13 @@ fn open_picked_format(
         RequestedFormatType::Exact(format),
     ))?;
     camera.open_stream()?;
+    // Media Foundation reads the rate back as the denominator of its ratio
+    // (1 for 30/1), so every Windows pick looked like 1 fps and fell through
+    // all probes. Its exact request only takes a native type at the listed
+    // rate, so the pick is what runs.
+    if cfg!(windows) {
+        return Ok((camera, format_label(&format)));
+    }
     // The camera can run at another rate than the pick (macOS reads it back
     // after the start). Below 30 fps the probes below take over.
     accept_opened(camera)
