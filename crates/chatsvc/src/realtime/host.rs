@@ -7,12 +7,17 @@ pub const DEFAULT_TROUTER_HOST: &str = "go-eu.trouter.teams.microsoft.com";
 /// Live-captured Teams Free bootstrap host (2026-12-03).
 pub const PERSONAL_TROUTER_HOST: &str = "go.trouter.teams.microsoft.com";
 const DISCOVER_BODY: &str = include_str!("../../assets/discover_host.js");
-const TROUTER_DOMAIN: &str = ".trouter.teams.microsoft.com";
+/// Accounts on the dogfood ring get their socket address from Trouter on `trouter-df`.
+const TROUTER_DOMAINS: [&str; 2] = [
+    ".trouter.teams.microsoft.com",
+    ".trouter-df.teams.microsoft.com",
+];
 
 /// The bearer is sent to this host, so only Microsoft Trouter names pass.
 pub fn is_trouter_host(host: &str) -> bool {
-    host.len() > TROUTER_DOMAIN.len()
-        && host.ends_with(TROUTER_DOMAIN)
+    TROUTER_DOMAINS
+        .iter()
+        .any(|domain| host.len() > domain.len() && host.ends_with(domain))
         && host.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'-'
         })
@@ -68,6 +73,9 @@ mod tests {
     fn accepts_trouter_hosts() {
         assert!(is_trouter_host("go-eu.trouter.teams.microsoft.com"));
         assert!(is_trouter_host("go-eu2.trouter.teams.microsoft.com"));
+        assert!(is_trouter_host(
+            "df-ent-euwe-02-f.trouter-df.teams.microsoft.com"
+        ));
     }
 
     #[test]
@@ -75,8 +83,11 @@ mod tests {
         for host in [
             "trouter.teams.microsoft.com",
             ".trouter.teams.microsoft.com",
+            "trouter-df.teams.microsoft.com",
+            ".trouter-df.teams.microsoft.com",
             "evil.com",
             "go-eu.trouter.teams.microsoft.com.evil.com",
+            "x.trouter-df.teams.microsoft.com.evil.com",
             "go-eu.trouter.teams.microsoft.com:8443",
             "a@go-eu.trouter.teams.microsoft.com",
             "x/..trouter.teams.microsoft.com",
