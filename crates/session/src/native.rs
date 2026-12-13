@@ -15,6 +15,7 @@ use crate::trace::{Phase, TimedConnectLayer, TimedResolver, current};
 
 const TOKEN_BODY: &str = "return token;";
 const CONCURRENCY: usize = 6;
+const MAX_POST_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TokenKey {
@@ -42,6 +43,8 @@ struct HeldToken {
 /// Sends requests from Rust; the app tab is asked only for an access token, which stays in memory until shortly before it expires.
 pub(crate) struct NativeHttp {
     client: reqwest::Client,
+    /// Follows no redirect, see `send`.
+    post_client: reqwest::Client,
     tokens: Mutex<HashMap<TokenKey, HeldToken>>,
     max_bytes: u64,
 }
@@ -49,14 +52,20 @@ pub(crate) struct NativeHttp {
 impl NativeHttp {
     pub(crate) fn new(timeout: Duration, max_bytes: u64) -> Option<Self> {
         ensure_crypto_provider();
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .dns_resolver(std::sync::Arc::new(TimedResolver))
-            .connector_layer(TimedConnectLayer)
+        let builder = || {
+            reqwest::Client::builder()
+                .timeout(timeout)
+                .dns_resolver(std::sync::Arc::new(TimedResolver))
+                .connector_layer(TimedConnectLayer)
+        };
+        let client = builder().build().ok()?;
+        let post_client = builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .ok()?;
         Some(NativeHttp {
             client,
+            post_client,
             tokens: Mutex::new(HashMap::new()),
             max_bytes,
         })
@@ -175,29 +184,7 @@ impl NativeHttp {
         request: &Request,
         credential: Option<&(App, String)>,
     ) -> reqwest::Result<ApiResponse> {
-        let mut builder = self.client.request(method(request.method), &request.url);
-        let mut has_content_type = false;
-        for (name, value) in &request.headers {
-            has_content_type |= name.eq_ignore_ascii_case("content-type");
-            builder = builder.header(name, value);
-        }
-        if let Some((app, token)) = credential.filter(|_| !request.anonymous) {
-            builder = builder
-                .bearer_auth(token)
-                .header("Origin", app.origins()[0]);
-        }
-        if let Some(encoded) = &request.body_base64 {
-            builder = builder.body(STANDARD.decode(encoded).unwrap_or_default());
-        } else if let Some(body) = &request.body {
-            if !has_content_type {
-                builder = builder.header("Content-Type", "application/json");
-            }
-            builder = builder.body(body.to_string());
-        } else if request.method != Method::Get {
-            // Some Teams fronts answer a bodyless DELETE or POST with 411 Length Required.
-            builder = builder.header(reqwest::header::CONTENT_LENGTH, 0);
-        }
-        let response = builder.send().await?;
+        let response = self.send(request, credential).await?;
         let status = response.status().as_u16();
         let retry_after = response
             .headers()
@@ -256,6 +243,81 @@ impl NativeHttp {
             retry_after,
         })
     }
+
+    /// The HTTP client turns a POST answered with 301 or 302 into a GET without a body. Teams
+    /// services answer a call to another region than the account's like that, so a message post
+    /// read the message list instead of sending. A POST follows redirects itself: only on its own
+    /// origin, with its method, body and token. Any other redirect is the answer.
+    async fn send(
+        &self,
+        request: &Request,
+        credential: Option<&(App, String)>,
+    ) -> reqwest::Result<reqwest::Response> {
+        if request.method != Method::Post {
+            return self
+                .builder(&self.client, &request.url, request, credential)
+                .send()
+                .await;
+        }
+        let mut url = request.url.clone();
+        let mut hops = 0;
+        loop {
+            let response = self
+                .builder(&self.post_client, &url, request, credential)
+                .send()
+                .await?;
+            match same_origin_redirect(&response) {
+                Some(next) if hops < MAX_POST_REDIRECTS => {
+                    url = next;
+                    hops += 1;
+                }
+                _ => return Ok(response),
+            }
+        }
+    }
+
+    fn builder(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        request: &Request,
+        credential: Option<&(App, String)>,
+    ) -> reqwest::RequestBuilder {
+        let mut builder = client.request(method(request.method), url);
+        let mut has_content_type = false;
+        for (name, value) in &request.headers {
+            has_content_type |= name.eq_ignore_ascii_case("content-type");
+            builder = builder.header(name, value);
+        }
+        if let Some((app, token)) = credential.filter(|_| !request.anonymous) {
+            builder = builder
+                .bearer_auth(token)
+                .header("Origin", app.origins()[0]);
+        }
+        if let Some(encoded) = &request.body_base64 {
+            builder = builder.body(STANDARD.decode(encoded).unwrap_or_default());
+        } else if let Some(body) = &request.body {
+            if !has_content_type {
+                builder = builder.header("Content-Type", "application/json");
+            }
+            builder = builder.body(body.to_string());
+        } else if request.method != Method::Get {
+            // Some Teams fronts answer a bodyless DELETE or POST with 411 Length Required.
+            builder = builder.header(reqwest::header::CONTENT_LENGTH, 0);
+        }
+        builder
+    }
+}
+
+fn same_origin_redirect(response: &reqwest::Response) -> Option<String> {
+    let status = response.status().as_u16();
+    if !matches!(status, 301 | 302 | 307 | 308) {
+        return None;
+    }
+    let current = response.url();
+    let location = response.headers().get("Location")?.to_str().ok()?;
+    let next = current.join(location).ok()?;
+    (next.origin() == current.origin()).then(|| next.to_string())
 }
 
 const TEAMS_BEARER_PATHS: [&str; 2] = ["/api/", "/registrar/"];
@@ -360,6 +422,93 @@ mod tests {
         let answer = http.exchange(&Request::delete(&url), None).await.unwrap();
         assert_eq!(answer.status, 200);
         assert!(server.await.unwrap().contains("content-length: 0"));
+    }
+
+    /// Answers each connection in turn and hands back the requests it read.
+    async fn serve(listener: tokio::net::TcpListener, answers: Vec<String>) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut requests = Vec::new();
+        for answer in answers {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request).to_lowercase();
+                let complete = text.find("\r\n\r\n").is_some_and(|end| {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |value| value.trim().parse().unwrap());
+                    request.len() >= end + 4 + length
+                });
+                if complete || read == 0 {
+                    break;
+                }
+            }
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            requests.push(String::from_utf8_lossy(&request).into_owned());
+        }
+        requests
+    }
+
+    fn redirect(status: &str, location: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_post_redirected_on_its_origin_is_posted_again_with_its_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/emea/messages", listener.local_addr().unwrap());
+        let created = r#"{"OriginalArrivalTime":1234}"#;
+        let server = tokio::spawn(serve(
+            listener,
+            vec![
+                redirect("301 Moved Permanently", "/emea-pilot2/messages"),
+                format!(
+                    "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{created}",
+                    created.len()
+                ),
+            ],
+        ));
+        let http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        let post = Request::with_body(Method::Post, &url, json!({"content": "hi"}));
+        let answer = http.exchange(&post, None).await.unwrap();
+        assert_eq!(answer.status, 201);
+        assert_eq!(answer.body["OriginalArrivalTime"], 1234);
+        let requests = server.await.unwrap();
+        assert!(
+            requests[1].starts_with("POST /emea-pilot2/messages "),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].ends_with(r#"{"content":"hi"}"#),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_post_redirected_to_another_origin_answers_with_the_redirect() {
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/messages", elsewhere.local_addr().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/messages", listener.local_addr().unwrap());
+        let server = tokio::spawn(serve(listener, vec![redirect("302 Found", &location)]));
+        let http = NativeHttp::new(Duration::from_secs(5), 1024).unwrap();
+        let post = Request::with_body(Method::Post, &url, json!({}));
+        let answer = http.exchange(&post, None).await.unwrap();
+        assert_eq!(answer.status, 302);
+        server.await.unwrap();
+        let reached = tokio::time::timeout(Duration::from_millis(200), elsewhere.accept()).await;
+        assert!(
+            reached.is_err(),
+            "the token must not follow to another origin"
+        );
     }
 
     #[test]
